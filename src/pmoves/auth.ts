@@ -24,23 +24,35 @@ declare global {
 }
 
 export interface PmovesAuthOptions {
-  /** Skip auth when token is unset (dev mode). Default: true */
+  /**
+   * Refuse every request that carries no Bearer token, whatever
+   * CIPHER_API_TOKEN holds. Default: read CIPHER_AUTH_REQUIRED per request.
+   */
+  required?: boolean
+  /** Skip auth when token is unset (dev mode). Default: true. Ignored when auth is required. */
   skipIfUnset?: boolean
 }
+
+const REQUIRED_ENV = 'CIPHER_AUTH_REQUIRED'
+const OFF_VALUES = new Set(['', '0', 'false', 'no', 'off'])
+
+// Dev mode is decided by an ABSENCE (no CIPHER_API_TOKEN), so a node whose
+// token never reached the container serves unauthenticated without saying so.
+// CIPHER_AUTH_REQUIRED turns that absence into a refusal. Any value other than
+// an explicit off value counts as on: a typo must not reopen dev mode.
+export function authRequired(): boolean {
+  const raw = (process.env[REQUIRED_ENV] ?? '').trim().toLowerCase()
+  return !OFF_VALUES.has(raw)
+}
+
+let devModeAnnounced = false
 
 // ─── Token cache ────────────────────────────────────────────────────────────
 // In-memory cache: token → {agentId, scopes, expires}
 // TTL: 60s — short enough to pick up revocations quickly, long enough to
 // avoid a PostgREST round-trip on every request.
 const TOKEN_CACHE_TTL_MS = 60_000
-const tokenCache = new Map<string, {agentId: string; scopes: string[]; expires: number}>()
-
-interface TokenRecord {
-  token_uuid: string
-  agent_id: string
-  scopes: string[]
-  revoked_at: string | null
-}
+const tokenCache = new Map<string, {agentId: string; expires: number; scopes: string[];}>()
 
 // Three outcomes, not two. `rejected` means the lookup SUCCEEDED and found no
 // active row: the token is unknown or revoked, and 401 is the truth.
@@ -126,7 +138,7 @@ export async function resolveToken(token: string): Promise<TokenResolution> {
         // cipher_agent_tokens lives in pmoves_core, not the default public
         // profile — without this header PostgREST 404s the lookup and every
         // per-agent token fails as "invalid".
-        headers: {apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, 'Accept-Profile': 'pmoves_core'},
+        headers: {'Accept-Profile': 'pmoves_core', apikey: serviceKey, Authorization: `Bearer ${serviceKey}`},
         signal: AbortSignal.timeout(3000),
       },
     )
@@ -177,26 +189,38 @@ export async function resolveToken(token: string): Promise<TokenResolution> {
 }
 
 export function createPmovesAuthMiddleware(options: PmovesAuthOptions = {}) {
-  const {skipIfUnset = true} = options
+  const {required, skipIfUnset = true} = options
 
-  return async function pmovesAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  return async function (req: Request, res: Response, next: NextFunction): Promise<void> {
     const header = req.headers.authorization ?? ''
     const match = /^Bearer\s+(.+)$/.exec(header)
     const token = match?.[1] ?? ''
 
     // No token provided
     if (!token) {
+      if (required ?? authRequired()) {
+        res.status(401).json({error: 'Unauthorized — Bearer token required'})
+        return
+      }
+
       // Check if legacy CIPHER_API_TOKEN env is set (bootstrap mode)
       const legacyToken = process.env[TOKEN_ENV] ?? ''
       if (!legacyToken && skipIfUnset) {
         // Dev mode: no token, no enforcement. Advisory agentId from tool args.
+        if (!devModeAnnounced) {
+          devModeAnnounced = true
+          process.stderr.write(`pmoves-auth: ${TOKEN_ENV} and ${REQUIRED_ENV} unset — serving unauthenticated requests (dev mode)\n`)
+        }
+
         req.agentId = undefined
         return next()
       }
+
       if (!legacyToken) {
         res.status(500).json({error: 'CIPHER_API_TOKEN not set and no Bearer token provided'})
         return
       }
+
       res.status(401).json({error: 'Unauthorized — Bearer token required'})
       return
     }
@@ -222,4 +246,4 @@ export function createPmovesAuthMiddleware(options: PmovesAuthOptions = {}) {
   }
 }
 
-export const PUBLIC_PATHS = new Set(['/health', '/healthz', '/.well-known/'])
+export const PUBLIC_PATHS = new Set(['/.well-known/', '/health', '/healthz'])
