@@ -10,14 +10,21 @@ const DEFAULT_HOST = '0.0.0.0'
 const DEFAULT_ANNOUNCE_INTERVAL_S = 60
 
 function announceHost(host: string): string {
+  // An explicit PMOVES_ANNOUNCE_HOST always wins: it is the operator's
+  // declaration of the routable address, and a non-wildcard bind is not
+  // necessarily routable (127.0.0.1 must not be announced to the bus).
+  const explicit = process.env.PMOVES_ANNOUNCE_HOST
+  if (explicit) {
+    return explicit
+  }
+
   // Bind host is not a routable address. When bound wide, announce the
-  // container hostname (routable inside the compose network) unless an
-  // explicit PMOVES_ANNOUNCE_HOST is set (e.g. `cipher-api`).
+  // container hostname (routable inside the compose network).
   if (host !== '0.0.0.0' && host !== '::') {
     return host
   }
 
-  return process.env.PMOVES_ANNOUNCE_HOST ?? os.hostname()
+  return os.hostname()
 }
 
 function parseArgs(): {host: string; port: number;} {
@@ -49,8 +56,13 @@ async function main(): Promise<void> {
     // last_announce_age_s stays bounded instead of growing forever
     // after a single startup publish.
     const intervalS = Number(process.env.PMOVES_ANNOUNCE_INTERVAL_S ?? DEFAULT_ANNOUNCE_INTERVAL_S)
-    const heartbeat = intervalS > 0
-      ? setInterval(() => nats.announce('cipher-memory', announceUrl, port), intervalS * 1000)
+    // Node timers are 32-bit signed milliseconds: clamp any operator-supplied
+    // interval to the 24.8-day ceiling so a 30-day heartbeat does not silently
+    // fire immediately (overflow) instead of when intended.
+    const MAX_INTERVAL_S = 2_147_483
+    const safeIntervalS = intervalS > 0 ? Math.min(intervalS, MAX_INTERVAL_S) : 0
+    const heartbeat = safeIntervalS > 0
+      ? setInterval(() => nats.announce('cipher-memory', announceUrl, port), safeIntervalS * 1000)
       : undefined
     heartbeat?.unref()
   } catch (error) {
